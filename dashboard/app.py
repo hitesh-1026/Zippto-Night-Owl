@@ -1,13 +1,13 @@
-
 from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-# --------------------------------------------------
+
+# ==================================================
 # CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -18,44 +18,72 @@ st.set_page_config(
     layout="wide"
 )
 
-# --------------------------------------------------
+
+# ==================================================
 # LOAD DATA
-# --------------------------------------------------
+# ==================================================
 
 @st.cache_data
 def load_data():
 
     all_data = pd.read_csv(DATA_DIR / "clean_delivered.csv")
     raw = pd.read_csv(DATA_DIR / "orders.csv")
-    assignment = pd.read_csv(
-        DATA_DIR / "experiment_assignment.csv"
-    )
+    assignment = pd.read_csv(DATA_DIR / "experiment_assignment.csv")
 
     all_data["created_ist"] = pd.to_datetime(
         all_data["created_ist"]
     )
 
-    # Keep launch-period data for business analysis
+    # Launch period begins on 28 September 2026
+    launch_date = pd.Timestamp("2026-09-28")
+
     df = all_data[
-        all_data["created_ist"] >= pd.Timestamp("2026-09-28")
+        all_data["created_ist"] >= launch_date
     ].copy()
 
     df["hour"] = df["created_ist"].dt.hour
+    df["date"] = df["created_ist"].dt.date
 
     df["period"] = df["hour"].apply(
-        lambda x: "Night" if x < 4 else "Day"
+        lambda h: "Night" if h < 4 else "Day"
     )
 
     df["on_time"] = (
         df["delivered_minutes"] <= df["promised_minutes"]
     )
 
+    # Hour bands
+    def get_hour_band(hour):
+        if 0 <= hour <= 3:
+            return "Midnight (00–03)"
+        elif 4 <= hour <= 7:
+            return "Early Morning (04–07)"
+        elif 8 <= hour <= 11:
+            return "Morning (08–11)"
+        elif 12 <= hour <= 15:
+            return "Afternoon (12–15)"
+        elif 16 <= hour <= 19:
+            return "Evening (16–19)"
+        else:
+            return "Late Evening (20–23)"
+
+    df["hour_band"] = df["hour"].apply(get_hour_band)
+
+    # Week number from launch
+    df["week_number"] = (
+        (df["created_ist"] - launch_date).dt.days // 7
+    ) + 1
+
+    df["week"] = "Week " + df["week_number"].astype(str)
+
     # Rider cost by hour
     rider_cost = {
         **{h: 58 for h in range(0, 4)},
-        4: 42, 5: 42,
+        4: 42,
+        5: 42,
         **{h: 34 for h in range(6, 22)},
-        22: 42, 23: 42
+        22: 42,
+        23: 42
     }
 
     df["rider_cost"] = df["hour"].map(rider_cost)
@@ -68,25 +96,35 @@ def load_data():
         - 7
     )
 
+    # Attach experiment assignment to each order
+    if (
+        "customer_id" in assignment.columns
+        and "experiment_group" in assignment.columns
+    ):
+        df = df.merge(
+            assignment[["customer_id", "experiment_group"]],
+            on="customer_id",
+            how="left"
+        )
+    else:
+        df["experiment_group"] = "Unknown"
+
     return all_data, df, raw, assignment
 
 
 all_data, df, raw, assignment = load_data()
 
-# --------------------------------------------------
-# CALCULATION FUNCTIONS
-# --------------------------------------------------
 
-def contribution_margin(data, store_cost):
+# ==================================================
+# HELPER FUNCTIONS
+# ==================================================
 
-    night_data = data[data["period"] == "Night"]
+def money(value):
+    return f"₹{value:,.2f}"
 
-    if len(night_data) == 0:
-        return 0
 
-    return (
-        night_data["order_contribution"].sum() - store_cost
-    ) / len(night_data)
+def safe_mean(series):
+    return series.mean() if len(series) else 0
 
 
 def refund_rate(data, period):
@@ -102,9 +140,80 @@ def refund_rate(data, period):
     return refunded_gmv / total_gmv * 100
 
 
-# --------------------------------------------------
-# SIDEBAR
-# --------------------------------------------------
+def calculate_night_cm(data):
+
+    night_data = data[data["period"] == "Night"].copy()
+
+    if night_data.empty:
+        return 0
+
+    # Fixed store cost:
+    # ₹2,300 per store per night, 4 stores per city.
+    # Count calendar nights represented in the selected data.
+    number_of_nights = night_data["date"].nunique()
+    number_of_cities = night_data["city"].nunique()
+
+    fixed_store_cost = (
+        2300 * 4 * number_of_cities * number_of_nights
+    )
+
+    return (
+        night_data["order_contribution"].sum() - fixed_store_cost
+    ) / len(night_data)
+
+
+def calculate_day_cm(data):
+
+    day_data = data[data["period"] == "Day"]
+
+    return safe_mean(day_data["order_contribution"])
+
+
+def show_order_drilldown(data):
+
+    st.subheader("Order-Level Drill-down")
+
+    columns = [
+        "order_id",
+        "customer_id",
+        "city",
+        "created_ist",
+        "hour",
+        "period",
+        "gmv",
+        "net_gmv",
+        "delivery_fee",
+        "order_contribution",
+        "on_time",
+        "experiment_group"
+    ]
+
+    available_columns = [
+        col for col in columns if col in data.columns
+    ]
+
+    st.dataframe(
+        data[available_columns].sort_values(
+            "created_ist",
+            ascending=False
+        ),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    csv = data[available_columns].to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        "Download filtered orders",
+        data=csv,
+        file_name="zippto_filtered_orders.csv",
+        mime="text/csv"
+    )
+
+
+# ==================================================
+# SIDEBAR NAVIGATION
+# ==================================================
 
 st.sidebar.title("🌙 Zippto Navigation")
 
@@ -119,54 +228,126 @@ page = st.sidebar.radio(
     ]
 )
 
-cities = ["All Cities"] + sorted(df["city"].unique())
+st.sidebar.divider()
+st.sidebar.subheader("Interactive Filters")
+
+
+# City filter
+cities = ["All Cities"] + sorted(df["city"].dropna().unique().tolist())
 
 selected_city = st.sidebar.selectbox(
-    "Select City",
+    "City",
     cities
 )
 
-if selected_city == "All Cities":
-    view = df.copy()
-    store_cost = 2300 * 4 * 4 * 56
-else:
-    view = df[df["city"] == selected_city].copy()
-    store_cost = 2300 * 4 * 56
+
+# Hour band filter
+hour_bands = [
+    "All Hours",
+    "Midnight (00–03)",
+    "Early Morning (04–07)",
+    "Morning (08–11)",
+    "Afternoon (12–15)",
+    "Evening (16–19)",
+    "Late Evening (20–23)"
+]
+
+selected_hour_band = st.sidebar.selectbox(
+    "Hour Band",
+    hour_bands
+)
+
+
+# Week filter
+weeks = sorted(
+    df["week_number"].dropna().unique().tolist()
+)
+
+week_options = ["All Weeks"] + [
+    f"Week {int(w)}" for w in weeks
+]
+
+selected_week = st.sidebar.selectbox(
+    "Week",
+    week_options
+)
+
+
+# Experiment group filter
+groups = ["All Groups"] + sorted(
+    df["experiment_group"].dropna().unique().tolist()
+)
+
+selected_group = st.sidebar.selectbox(
+    "Experiment Group",
+    groups
+)
+
+
+# ==================================================
+# APPLY FILTERS
+# ==================================================
+
+view = df.copy()
+
+if selected_city != "All Cities":
+    view = view[view["city"] == selected_city]
+
+if selected_hour_band != "All Hours":
+    view = view[view["hour_band"] == selected_hour_band]
+
+if selected_week != "All Weeks":
+    week_num = int(selected_week.replace("Week ", ""))
+    view = view[view["week_number"] == week_num]
+
+if selected_group != "All Groups":
+    view = view[
+        view["experiment_group"] == selected_group
+    ]
+
 
 night = view[view["period"] == "Night"]
 day = view[view["period"] == "Day"]
 
-night_cm = contribution_margin(view, store_cost)
-day_cm = (
-    day["order_contribution"].mean()
-    if len(day) else 0
+night_cm = calculate_night_cm(view)
+day_cm = calculate_day_cm(view)
+
+st.sidebar.divider()
+
+st.sidebar.caption(
+    f"Filtered orders: {len(view):,}"
 )
 
-# --------------------------------------------------
+
+# ==================================================
 # HEADER
-# --------------------------------------------------
+# ==================================================
 
 st.title("🌙 ZIPTTO NIGHT OWL")
 st.subheader("Midnight Grocery Delivery Analytics")
 
 st.caption(
-    "Business performance analysis | Launch period: "
-    "28 September – 22 November 2026"
+    "Business performance analysis | "
+    "Launch period: 28 September – 22 November 2026"
+)
+
+st.caption(
+    "Use the sidebar filters to explore performance by city, "
+    "hour band, week and experiment group."
 )
 
 st.divider()
 
-# --------------------------------------------------
+
+# ==================================================
 # 1. EXECUTIVE OVERVIEW
-# --------------------------------------------------
+# ==================================================
 
 if page == "Executive Overview":
 
     st.header("Executive Overview")
 
-    night_customers = (
-        night.groupby("customer_id").size()
-    )
+    night_customers = night.groupby("customer_id").size()
 
     repeat_rate = (
         (night_customers >= 2).mean() * 100
@@ -178,43 +359,25 @@ if page == "Executive Overview":
         if len(view) else 0
     )
 
+    aov = safe_mean(view["gmv"])
+
+    on_time_rate = (
+        safe_mean(view["on_time"]) * 100
+    )
+
     c1, c2, c3, c4 = st.columns(4)
 
-    c1.metric(
-        "Clean Delivered Orders",
-        f"{len(all_data):,}"
-    )
-
-    c2.metric(
-        "Night Order Share",
-        f"{night_share:.2f}%"
-    )
-
-    c3.metric(
-        "Night Repeat Rate",
-        f"{repeat_rate:.2f}%"
-    )
-
-    c4.metric(
-        "Night CM / Order",
-        f"₹{night_cm:.2f}"
-    )
+    c1.metric("Filtered Orders", f"{len(view):,}")
+    c2.metric("Night Order Share", f"{night_share:.2f}%")
+    c3.metric("Night Repeat Rate", f"{repeat_rate:.2f}%")
+    c4.metric("Average Order Value", money(aov))
 
     c5, c6, c7, c8 = st.columns(4)
 
-    c5.metric("Day CM / Order", f"₹{day_cm:.2f}")
-
-    c6.metric(
-        "Night Refund Rate",
-        f"{refund_rate(view, 'Night'):.2f}%"
-    )
-
-    c7.metric(
-        "Day Refund Rate",
-        f"{refund_rate(view, 'Day'):.2f}%"
-    )
-
-    c8.metric("Cities", df["city"].nunique())
+    c5.metric("Night CM / Order", money(night_cm))
+    c6.metric("Day CM / Order", money(day_cm))
+    c7.metric("On-Time Delivery", f"{on_time_rate:.2f}%")
+    c8.metric("Cities", view["city"].nunique())
 
     st.divider()
 
@@ -260,20 +423,32 @@ if page == "Executive Overview":
 
     st.subheader("Business Insights")
 
-    st.warning(
-        f"Night operations generate a contribution margin of "
-        f"₹{night_cm:.2f} per order."
+    st.write(
+        f"Total filtered net GMV: **{money(view['net_gmv'].sum())}**"
     )
 
-    st.info(
-        "The night repeat rate indicates strong customer retention, "
-        "but profitability requires improvement."
+    st.write(
+        f"Night orders: **{len(night):,}** | "
+        f"Day orders: **{len(day):,}**"
     )
 
+    if night_cm < 0:
+        st.warning(
+            f"Night operations have a negative contribution margin "
+            f"of {money(night_cm)} per order under the current cost model."
+        )
+    else:
+        st.success(
+            f"Night operations have a positive contribution margin "
+            f"of {money(night_cm)} per order."
+        )
 
-# --------------------------------------------------
+    show_order_drilldown(view)
+
+
+# ==================================================
 # 2. NIGHT VS DAY ANALYSIS
-# --------------------------------------------------
+# ==================================================
 
 elif page == "Night vs Day Analysis":
 
@@ -281,11 +456,17 @@ elif page == "Night vs Day Analysis":
 
     comparison = view.groupby("period").agg(
         Orders=("order_id", "count"),
+        GMV=("gmv", "sum"),
+        Net_GMV=("net_gmv", "sum"),
         AOV=("gmv", "mean"),
         On_Time=("on_time", "mean")
     ).reset_index()
 
     comparison["On_Time"] *= 100
+
+    comparison["CM_per_Order"] = comparison["period"].apply(
+        lambda p: night_cm if p == "Night" else day_cm
+    )
 
     col1, col2 = st.columns(2)
 
@@ -368,12 +549,20 @@ elif page == "Night vs Day Analysis":
 
     st.plotly_chart(fig, use_container_width=True)
 
-    st.dataframe(comparison.round(2), use_container_width=True)
+    st.subheader("Performance Table")
+
+    st.dataframe(
+        comparison.round(2),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    show_order_drilldown(view)
 
 
-# --------------------------------------------------
+# ==================================================
 # 3. CITY PERFORMANCE
-# --------------------------------------------------
+# ==================================================
 
 elif page == "City Performance":
 
@@ -402,17 +591,13 @@ elif page == "City Performance":
 
     city_margins = []
 
-    for city in df["city"].unique():
+    for city in view["city"].dropna().unique():
 
-        city_night = df[
-            (df["city"] == city)
-            & (df["period"] == "Night")
+        city_data_filtered = view[
+            view["city"] == city
         ]
 
-        margin = contribution_margin(
-            city_night,
-            2300 * 4 * 56
-        )
+        margin = calculate_night_cm(city_data_filtered)
 
         city_margins.append({
             "City": city,
@@ -421,56 +606,70 @@ elif page == "City Performance":
 
     city_margin_df = pd.DataFrame(city_margins)
 
-    fig = px.bar(
-        city_margin_df,
-        x="City",
-        y="Night CM per Order (₹)",
-        color="Night CM per Order (₹)",
-        title="City-wise Night Profitability"
-    )
+    if not city_margin_df.empty:
 
-    st.plotly_chart(fig, use_container_width=True)
+        fig = px.bar(
+            city_margin_df,
+            x="City",
+            y="Night CM per Order (₹)",
+            color="Night CM per Order (₹)",
+            title="City-wise Night Profitability"
+        )
 
-    st.dataframe(
-        city_margin_df.round(2),
-        use_container_width=True
-    )
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.dataframe(
+            city_margin_df.round(2),
+            use_container_width=True,
+            hide_index=True
+        )
 
     st.subheader("City Performance Table")
 
     st.dataframe(
         city_data.round(2),
-        use_container_width=True
+        use_container_width=True,
+        hide_index=True
     )
 
+    show_order_drilldown(view)
 
-# --------------------------------------------------
+
+# ==================================================
 # 4. FREE DELIVERY EXPERIMENT
-# --------------------------------------------------
+# ==================================================
 
 elif page == "Free Delivery Experiment":
 
     st.header("Free Delivery Experiment")
 
+    # Experiment results use the complete assigned-user population.
+    # City, hour-band and week filters are applied to the order data.
+    experiment_data = assignment.copy()
+
     night_customer_orders = (
-        df[df["period"] == "Night"]
+        view[view["period"] == "Night"]
         .groupby("customer_id")
         .size()
         .rename("night_orders")
     )
 
-    experiment = assignment.merge(
+    experiment_data = experiment_data.merge(
         night_customer_orders,
-        left_on="customer_id",
-        right_index=True,
+        on="customer_id",
         how="left"
     )
 
-    experiment["night_orders"] = (
-        experiment["night_orders"].fillna(0)
+    experiment_data["night_orders"] = (
+        experiment_data["night_orders"].fillna(0)
     )
 
-    results = experiment.groupby(
+    if selected_group != "All Groups":
+        experiment_data = experiment_data[
+            experiment_data["experiment_group"] == selected_group
+        ]
+
+    results = experiment_data.groupby(
         "experiment_group"
     ).agg(
         Assigned_Users=("customer_id", "nunique"),
@@ -478,58 +677,72 @@ elif page == "Free Delivery Experiment":
         Average_Orders=("night_orders", "mean")
     ).reset_index()
 
-    control = results.loc[
-        results["experiment_group"] == "control",
-        "Average_Orders"
-    ].iloc[0]
+    if len(results) > 0:
 
-    free = results.loc[
-        results["experiment_group"] == "free_delivery",
-        "Average_Orders"
-    ].iloc[0]
+        fig = px.bar(
+            results,
+            x="experiment_group",
+            y="Average_Orders",
+            color="experiment_group",
+            title="Average Night Orders per Assigned User"
+        )
 
-    lift = ((free / control) - 1) * 100
+        st.plotly_chart(fig, use_container_width=True)
 
-    c1, c2, c3 = st.columns(3)
+        st.subheader("Experiment Results")
 
-    c1.metric(
-        "Control Users",
-        f"{int(results.loc[results.experiment_group == 'control', 'Assigned_Users'].iloc[0]):,}"
-    )
+        st.dataframe(
+            results.round(4),
+            use_container_width=True,
+            hide_index=True
+        )
 
-    c2.metric(
-        "Free Delivery Users",
-        f"{int(results.loc[results.experiment_group == 'free_delivery', 'Assigned_Users'].iloc[0]):,}"
-    )
+        if selected_group == "All Groups":
 
-    c3.metric("Order Lift", f"{lift:.2f}%")
+            control_rows = results[
+                results["experiment_group"] == "control"
+            ]
 
-    fig = px.bar(
-        results,
-        x="experiment_group",
-        y="Average_Orders",
-        color="experiment_group",
-        title="Average Night Orders per Assigned User"
-    )
+            free_rows = results[
+                results["experiment_group"] == "free_delivery"
+            ]
 
-    st.plotly_chart(fig, use_container_width=True)
+            if not control_rows.empty and not free_rows.empty:
 
-    st.subheader("Experiment Results")
+                control = control_rows["Average_Orders"].iloc[0]
+                free = free_rows["Average_Orders"].iloc[0]
 
-    st.dataframe(
-        results.round(4),
-        use_container_width=True
-    )
+                lift = (
+                    ((free / control) - 1) * 100
+                    if control else 0
+                )
 
-    st.info(
-        "Free delivery increased average night orders per assigned "
-        "user by 14.85%. This does not establish an improvement in profit."
-    )
+                c1, c2, c3 = st.columns(3)
+
+                c1.metric(
+                    "Control Users",
+                    f"{int(control_rows['Assigned_Users'].iloc[0]):,}"
+                )
+
+                c2.metric(
+                    "Free Delivery Users",
+                    f"{int(free_rows['Assigned_Users'].iloc[0]):,}"
+                )
+
+                c3.metric("Order Lift", f"{lift:.2f}%")
+
+                st.info(
+                    "The observed order-frequency difference does not "
+                    "by itself establish an improvement in profitability."
+                )
+
+    else:
+        st.info("No experiment data is available for these filters.")
 
 
-# --------------------------------------------------
+# ==================================================
 # 5. DATA QUALITY
-# --------------------------------------------------
+# ==================================================
 
 elif page == "Data Quality":
 
@@ -546,22 +759,14 @@ elif page == "Data Quality":
         .sum()
     )
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
 
-    c1.metric(
-        "Raw Order Rows",
-        f"{len(raw):,}"
-    )
+    c1.metric("Raw Order Rows", f"{len(raw):,}")
+    c2.metric("Clean Delivered Orders", f"{len(all_data):,}")
+    c3.metric("Duplicate Rows", f"{duplicates:,}")
+    c4.metric("UTC Timestamp Rows", f"{utc_count:,}")
 
-    c2.metric(
-        "Duplicate Rows",
-        f"{duplicates:,}"
-    )
-
-    c3.metric(
-        "UTC Timestamp Rows",
-        f"{utc_count:,}"
-    )
+    st.divider()
 
     st.subheader("Order Status Distribution")
 
@@ -590,22 +795,30 @@ elif page == "Data Quality":
             "Raw order rows",
             "Cleaned delivered orders",
             "Duplicate rows",
-            "UTC timestamp rows"
+            "UTC timestamp rows",
+            "Cities in launch period",
+            "Experiment assigned users"
         ],
         "Value": [
             len(raw),
             len(all_data),
             duplicates,
-            utc_count
+            utc_count,
+            df["city"].nunique(),
+            assignment["customer_id"].nunique()
         ]
     })
 
-    st.dataframe(summary, use_container_width=True)
+    st.dataframe(
+        summary,
+        use_container_width=True,
+        hide_index=True
+    )
 
 
-# --------------------------------------------------
+# ==================================================
 # FOOTER
-# --------------------------------------------------
+# ==================================================
 
 st.divider()
 
